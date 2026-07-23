@@ -12,16 +12,34 @@ from isaaclab.actuators.actuator_cfg import IdealPDActuatorCfg
 from isaaclab.envs import DirectRLEnvCfg
 from isaaclab.sensors import ContactSensorCfg
 from isaaclab.scene import InteractiveSceneCfg
-from isaaclab.sim import PhysxCfg, SimulationCfg
+from isaaclab.sim import SimulationCfg
 from isaaclab.utils import configclass
 from isaaclab.sensors.ray_caster import patterns
 
-from .tacmap_sensor.sharpa_tacmap_cfg import SharpaTacmapCfg
+try:
+    from isaaclab_physx.physics import PhysxCfg
+
+    _ISAACLAB_V3 = True
+except ImportError:
+    from isaaclab.sim import PhysxCfg
+
+    _ISAACLAB_V3 = False
+
+if __package__:
+    from .tacmap_sensor.sharpa_tacmap_cfg import SharpaTacmapCfg
+else:
+    from tacmap_sensor.sharpa_tacmap_cfg import SharpaTacmapCfg
+
+
+def _quat_wxyz(value):
+    """Convert legacy TacMap wxyz quaternions to IsaacLab's active convention."""
+    return (value[1], value[2], value[3], value[0]) if _ISAACLAB_V3 else value
 
 
 
 @configclass
 class SharpaWaveEnvCfg(DirectRLEnvCfg):
+    isaaclab_v3 = _ISAACLAB_V3
     # env
     episode_length_s = 20.0
     action_space = 22
@@ -39,14 +57,16 @@ class SharpaWaveEnvCfg(DirectRLEnvCfg):
         dt=1 / 240,
         render_interval=2,
         gravity=(0.0, 0.0, -0.05),
-        physx=PhysxCfg(
-            solver_type=1,
-            max_position_iteration_count=8,
-            max_velocity_iteration_count=0,
-            bounce_threshold_velocity=0.2,
-            gpu_max_rigid_contact_count=8388608, # 2**23
-            gpu_max_rigid_patch_count=5*2**18
-        ),
+        **{
+            "physics" if _ISAACLAB_V3 else "physx": PhysxCfg(
+                solver_type=1,
+                max_position_iteration_count=8,
+                max_velocity_iteration_count=0,
+                bounce_threshold_velocity=0.2,
+                gpu_max_rigid_contact_count=8388608, # 2**23
+                gpu_max_rigid_patch_count=5*2**18
+            )
+        },
     )
     # robot
     robot_cfg: ArticulationCfg = ArticulationCfg(
@@ -87,7 +107,7 @@ class SharpaWaveEnvCfg(DirectRLEnvCfg):
         ),
         init_state=ArticulationCfg.InitialStateCfg(
             pos=(0.0, 0.0, 0.5),
-            rot=(1.0, 0.0, 0.0, 0.0),
+            rot=_quat_wxyz((1.0, 0.0, 0.0, 0.0)),
             joint_pos={
                 "right_thumb_CMC_FE": math.pi/180 * 0.0,
                 "right_thumb_CMC_AA": math.pi/180 * 0.0,
@@ -190,7 +210,14 @@ class SharpaWaveEnvCfg(DirectRLEnvCfg):
 
     # presser object
     presser_name="square_2"
-    presser_init_pos=[4.0472246564992175e-07, -0.025318063702228378, -0.022740620164500486, 0.9659258262890691, -0.25881904510251796, 9.718005352954428e-17, 9.824732604252323e-17]
+    presser_init_pos = [
+        4.0472246564992175e-07,
+        -0.025318063702228378,
+        -0.022740620164500486,
+        *_quat_wxyz(
+            (0.9659258262890691, -0.25881904510251796, 9.718005352954428e-17, 9.824732604252323e-17)
+        ),
+    ]
     press_direction = [0.99998827, 0.00242228, 0.00419551]
     press_info = presser_name
     object_cfg: RigidObjectCfg = RigidObjectCfg(
@@ -216,7 +243,10 @@ class SharpaWaveEnvCfg(DirectRLEnvCfg):
             mass_props=sim_utils.MassPropertiesCfg(mass=0.2),
             scale=(1., 1., 1.),
         ),
-        init_state=RigidObjectCfg.InitialStateCfg(pos=(6.000e-04, 0, 9.933e-01), rot=( 0.7015, -0.7126, -0.0049, -0.0050)),
+        init_state=RigidObjectCfg.InitialStateCfg(
+            pos=(6.000e-04, 0, 9.933e-01),
+            rot=_quat_wxyz((0.7015, -0.7126, -0.0049, -0.0050)),
+        ),
     )
 
     # tacmap sensor
@@ -231,7 +261,9 @@ class SharpaWaveEnvCfg(DirectRLEnvCfg):
             mesh_prim_paths=[SharpaTacmapCfg.RaycastTargetCfg(prim_expr="/World/envs/env_.*/object/geometry/mesh"),],
             update_period=0.0,
             pattern_cfg=patterns.GridPatternCfg(resolution=0.01, size=(0.5, 0.5)),
-            offset=SharpaTacmapCfg.OffsetCfg(pos=(0.0, 0.0, 0.0), rot=(1.0, 0.0, 0.0, 0.0), convention="world"),
+            offset=SharpaTacmapCfg.OffsetCfg(
+                pos=(0.0, 0.0, 0.0), rot=_quat_wxyz((1.0, 0.0, 0.0, 0.0)), convention="world"
+            ),
             data_types=["distance_along_normal"],
             points_npy=POINTS_NPY_TH,
             normals_npy=NORMALS_NPY_TH,
@@ -245,7 +277,9 @@ class SharpaWaveEnvCfg(DirectRLEnvCfg):
             mesh_prim_paths=[SharpaTacmapCfg.RaycastTargetCfg(prim_expr="/World/envs/env_.*/object/geometry/mesh"),],
             update_period=0.0,
             pattern_cfg=patterns.GridPatternCfg(resolution=0.01, size=(0.5, 0.5)),
-            offset=SharpaTacmapCfg.OffsetCfg(pos=(0.0, 0.0, 0.0), rot=(1.0, 0.0, 0.0, 0.0), convention="world"),
+            offset=SharpaTacmapCfg.OffsetCfg(
+                pos=(0.0, 0.0, 0.0), rot=_quat_wxyz((1.0, 0.0, 0.0, 0.0)), convention="world"
+            ),
             data_types=["distance_along_normal"],
             points_npy=POINTS_NPY_4F,
             normals_npy=NORMALS_NPY_4F,
@@ -259,7 +293,9 @@ class SharpaWaveEnvCfg(DirectRLEnvCfg):
             mesh_prim_paths=[SharpaTacmapCfg.RaycastTargetCfg(prim_expr="/World/envs/env_.*/object/geometry/mesh"),],
             update_period=0.0,
             pattern_cfg=patterns.GridPatternCfg(resolution=0.01, size=(0.5, 0.5)),
-            offset=SharpaTacmapCfg.OffsetCfg(pos=(0.0, 0.0, 0.0), rot=(1.0, 0.0, 0.0, 0.0), convention="world"),
+            offset=SharpaTacmapCfg.OffsetCfg(
+                pos=(0.0, 0.0, 0.0), rot=_quat_wxyz((1.0, 0.0, 0.0, 0.0)), convention="world"
+            ),
             data_types=["distance_along_normal"],
             points_npy=POINTS_NPY_4F,
             normals_npy=NORMALS_NPY_4F,
@@ -273,7 +309,9 @@ class SharpaWaveEnvCfg(DirectRLEnvCfg):
             mesh_prim_paths=[SharpaTacmapCfg.RaycastTargetCfg(prim_expr="/World/envs/env_.*/object/geometry/mesh"),],
             update_period=0.0,
             pattern_cfg=patterns.GridPatternCfg(resolution=0.01, size=(0.5, 0.5)),
-            offset=SharpaTacmapCfg.OffsetCfg(pos=(0.0, 0.0, 0.0), rot=(1.0, 0.0, 0.0, 0.0), convention="world"),
+            offset=SharpaTacmapCfg.OffsetCfg(
+                pos=(0.0, 0.0, 0.0), rot=_quat_wxyz((1.0, 0.0, 0.0, 0.0)), convention="world"
+            ),
             data_types=["distance_along_normal"],
             points_npy=POINTS_NPY_4F,
             normals_npy=NORMALS_NPY_4F,
@@ -287,7 +325,9 @@ class SharpaWaveEnvCfg(DirectRLEnvCfg):
             mesh_prim_paths=[SharpaTacmapCfg.RaycastTargetCfg(prim_expr="/World/envs/env_.*/object/geometry/mesh"),],
             update_period=0.0,
             pattern_cfg=patterns.GridPatternCfg(resolution=0.01, size=(0.5, 0.5)),
-            offset=SharpaTacmapCfg.OffsetCfg(pos=(0.0, 0.0, 0.0), rot=(1.0, 0.0, 0.0, 0.0), convention="world"),
+            offset=SharpaTacmapCfg.OffsetCfg(
+                pos=(0.0, 0.0, 0.0), rot=_quat_wxyz((1.0, 0.0, 0.0, 0.0)), convention="world"
+            ),
             data_types=["distance_along_normal"],
             points_npy=POINTS_NPY_4F,
             normals_npy=NORMALS_NPY_4F,
@@ -354,6 +394,13 @@ class SharpaWaveEnvCfg(DirectRLEnvCfg):
 
     # presser action
     action_target_fingertip = (1,'index')
-    action_target_pos = [[-0.024952680912017827, -0.018483116497920175, 0.002010279779405183, 0.7071067811801017, -3.019609190115596e-06, 0.7071067811800986, -3.0196091876020132e-06]]
+    action_target_pos = [[
+        -0.024952680912017827,
+        -0.018483116497920175,
+        0.002010279779405183,
+        *_quat_wxyz(
+            (0.7071067811801017, -3.019609190115596e-06, 0.7071067811800986, -3.0196091876020132e-06)
+        ),
+    ]]
 
     env_info = {}

@@ -3,7 +3,10 @@ import cv2
 import torch
 from collections import deque
 import os
-from .vbts_viz_wrapper import VBTSVizWrapper
+if __package__:
+    from .vbts_viz_wrapper import VBTSVizWrapper
+else:
+    from vbts_viz_wrapper import VBTSVizWrapper
 
 class TactileAlignWrapper(VBTSVizWrapper):
     def __init__(self, env, show=True, env_idx=[0]):

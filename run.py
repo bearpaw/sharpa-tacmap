@@ -60,9 +60,14 @@ simulation_app = app_launcher.app
 import torch
 import numpy as np
 
-from tacmap_sensor.env import SharpaWaveInhandRotateTactileAlignEnv
-from tacmap_sensor.env_cfg import SharpaWaveEnvCfg
-from tacmap_sensor.tactile_align_wrapper import TactileAlignWrapper
+if __package__:
+    from .env import SharpaWaveInhandRotateTactileAlignEnv
+    from .env_cfg import SharpaWaveEnvCfg
+    from .tactile_align_wrapper import TactileAlignWrapper
+else:
+    from env import SharpaWaveInhandRotateTactileAlignEnv
+    from env_cfg import SharpaWaveEnvCfg
+    from tactile_align_wrapper import TactileAlignWrapper
 
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
@@ -105,7 +110,10 @@ def main():
             ).tolist()
 
     if args_cli.presser_init_rot is not None:
-        env_cfg.presser_init_pos[3:] = args_cli.presser_init_rot
+        presser_init_rot = args_cli.presser_init_rot
+        if env_cfg.isaaclab_v3:
+            presser_init_rot = [*presser_init_rot[1:], presser_init_rot[0]]
+        env_cfg.presser_init_pos[3:] = presser_init_rot
 
     if args_cli.action_target_pos_file is not None:
         action_target_pos_path = args_cli.action_target_pos_file
@@ -119,6 +127,9 @@ def main():
             raise FileNotFoundError(f"action_target_pos file not found: {action_target_pos_path}")
 
         env_cfg.action_target_pos = np.load(action_target_pos_path)
+        if env_cfg.isaaclab_v3:
+            env_cfg.action_target_pos = env_cfg.action_target_pos.copy()
+            env_cfg.action_target_pos[:, 3:7] = env_cfg.action_target_pos[:, [4, 5, 6, 3]]
     else:
         env_cfg.action_target_pos = np.array(env_cfg.action_target_pos)
 

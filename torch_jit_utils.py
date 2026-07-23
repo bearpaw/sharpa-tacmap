@@ -29,10 +29,7 @@ def quat_rotate(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     Returns:
         Rotated vector(s). Shape (..., 3).
     """
-    zeros = torch.zeros_like(v[..., :1])
-    v_as_quat = torch.cat([zeros, v], dim=-1)  # (..., 4)
-    v_rot = quat_mul(quat_mul(q, v_as_quat), quat_inv(q))
-    return v_rot[..., 1:]  # drop scalar part
+    return quat_apply(q, v)
 
 @torch.jit.script
 def transform_between_frames(p_A: torch.Tensor, q_A: torch.Tensor,

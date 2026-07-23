@@ -4,20 +4,31 @@ from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
 import torch
+import warp as wp
 
-import omni.physics.tensors.impl.api as physx
-from isaacsim.core.prims import XFormPrim
 import isaaclab.utils.math as math_utils
 from isaaclab.sensors.ray_caster.multi_mesh_ray_caster_data import MultiMeshRayCasterData
-from isaaclab.sensors.ray_caster.ray_cast_utils import obtain_world_pose_from_view
 from isaaclab.utils.warp import raycast_dynamic_meshes
-from isaaclab.sensors.ray_caster.multi_mesh_ray_caster import MultiMeshRayCaster
 
-from ..torch_jit_utils import deform_quantize
+try:
+    from isaaclab_physx.sensors.ray_caster.multi_mesh_ray_caster import MultiMeshRayCaster
+    from isaaclab.utils.warp import ProxyArray
+
+    _ISAACLAB_V3 = True
+except ImportError:
+    from isaaclab.sensors.ray_caster.multi_mesh_ray_caster import MultiMeshRayCaster
+    from isaaclab.sensors.ray_caster.ray_cast_utils import obtain_world_pose_from_view
+
+    _ISAACLAB_V3 = False
+
+if __package__ and "." in __package__:
+    from ..torch_jit_utils import deform_quantize
+else:
+    from torch_jit_utils import deform_quantize
 import torchvision.transforms as transforms
 
 if TYPE_CHECKING:
-    from .sharpa_multi_mesh_vbts_cfg import SharpaMultiMeshVBTSCfg
+    from .sharpa_tacmap_cfg import SharpaTacmapCfg
 
 import omni.usd as omni_usd
 from pxr import Gf, UsdGeom, Sdf, Vt
@@ -26,19 +37,20 @@ from pxr import Gf, UsdGeom, Sdf, Vt
 class SharpaTacmap(MultiMeshRayCaster):
     """Sharpa Vision-Based Tactile Sensor (VBTS) based on ray casting from surface points and normals."""
 
-    cfg: SharpaMultiMeshVBTSCfg
+    cfg: SharpaTacmapCfg
     UNSUPPORTED_TYPES: ClassVar[set[str]] = set()
 
-    def __init__(self, cfg: SharpaMultiMeshVBTSCfg):
+    def __init__(self, cfg: SharpaTacmapCfg):
         # check data_types, no need to write additional functions as ray_caster_camera.py
         for name in cfg.data_types:
             if name not in ["distance_along_normal"]:
                 raise ValueError(f"Unsupported data type: {name}")
         # initialize
         super().__init__(cfg)
-        MultiMeshRayCaster.__init__(self, cfg)
-        # create empty variables for storing output data
-        self._data = MultiMeshRayCasterData()
+
+    @property
+    def _sensor_count(self) -> int:
+        return self._view_count if _ISAACLAB_V3 else self._view.count
 
     # view.count = num_envs * sensors_per_env
     def __str__(self) -> str:
@@ -47,9 +59,9 @@ class SharpaTacmap(MultiMeshRayCaster):
             f"\tview type            : {self._view.__class__}\n"
             f"\tupdate period (s)    : {self.cfg.update_period}\n"
             f"\tnumber of meshes     : {self._num_envs} x {sum(self._num_meshes_per_env.values())}\n"
-            f"\tnumber of sensors    : {self._view.count}\n"
+            f"\tnumber of sensors    : {self._sensor_count}\n"
             f"\tnumber of rays/sensor: {self.num_rays}\n"
-            f"\ttotal number of rays : {self.num_rays * self._view.count}"
+            f"\ttotal number of rays : {self.num_rays * self._sensor_count}"
         )
     """
     Properties
@@ -88,8 +100,8 @@ class SharpaTacmap(MultiMeshRayCaster):
 
     def _initialize_rays_impl(self):
         # Create all indices buffer and Create frame count buffer
-        self._ALL_INDICES = torch.arange(self._view.count, device=self._device, dtype=torch.long)
-        self._frame = torch.zeros(self._view.count, device=self._device, dtype=torch.long)
+        self._ALL_INDICES = torch.arange(self._sensor_count, device=self._device, dtype=torch.long)
+        self._frame = torch.zeros(self._sensor_count, device=self._device, dtype=torch.long)
 
         # read the points and normals on the surface points array (load on CPU then copy to device)
         resolution_step = self.cfg.resolution_step
@@ -108,7 +120,9 @@ class SharpaTacmap(MultiMeshRayCaster):
         pts = torch.tensor(pts_np, dtype=torch.float32, device=self._device)
         nrms = torch.tensor(nrm_np, dtype=torch.float32, device=self._device)
 
-        self.blur = transforms.GaussianBlur(kernel_size=(9//self.cfg.resolution_step, 9//self.cfg.resolution_step), sigma=(1.5, 1.5))
+        self.blur = transforms.GaussianBlur(
+            kernel_size=(9 // self.cfg.resolution_step, 9 // self.cfg.resolution_step), sigma=(1.5, 1.5)
+        )
 
         self.pts = pts.clone()
 
@@ -123,24 +137,47 @@ class SharpaTacmap(MultiMeshRayCaster):
         # create buffers after self.num_rays is properly set
         self._create_buffers()
 
+        if _ISAACLAB_V3:
+            offset_quat = math_utils.convert_camera_frame_orientation_convention(
+                torch.tensor([self.cfg.offset.rot], device=self._device),
+                origin=self.cfg.offset.convention,
+                target="world",
+            )
+            pts = math_utils.quat_apply(offset_quat.repeat(self.num_rays, 1), pts)
+            pts += torch.tensor(self.cfg.offset.pos, device=self._device)
+            nrms = math_utils.quat_apply(offset_quat.repeat(self.num_rays, 1), nrms)
+
         # ray_starts and ray_directions size become:
         # (num_envs, N, 3)
         # include the value of pts and nrms, in AttachedBody reference frame
-        self.ray_starts_att = pts.unsqueeze(0).repeat(self._view.count, 1, 1)
-        self.ray_directions_att = nrms.unsqueeze(0).repeat(self._view.count, 1, 1)
+        self.ray_starts_att = pts.unsqueeze(0).repeat(self._sensor_count, 1, 1).contiguous()
+        self.ray_directions_att = nrms.unsqueeze(0).repeat(self._sensor_count, 1, 1).contiguous()
         # create buffer for storing ray hits (num_envs, N, 3)
-        self.ray_hits_w = torch.zeros(self._view.count, self.num_rays, 3, device=self._device)
+        if _ISAACLAB_V3:
+            self.ray_starts = ProxyArray(wp.from_torch(self.ray_starts_att, dtype=wp.vec3f))
+            self.ray_directions = ProxyArray(wp.from_torch(self.ray_directions_att, dtype=wp.vec3f))
+            self.ray_hits_w = self._data.ray_hits_w.torch
+        else:
+            self.ray_hits_w = torch.zeros(self._sensor_count, self.num_rays, 3, device=self._device)
 
         # offset pose (same as camera)
         quat_w = math_utils.convert_camera_frame_orientation_convention(
             torch.tensor([self.cfg.offset.rot], device=self._device),
             origin=self.cfg.offset.convention, target="world"
         )
-        self._offset_quat = quat_w.repeat(self._view.count, 1)
-        self._offset_pos = torch.tensor(list(self.cfg.offset.pos), device=self._device).repeat(self._view.count, 1)
-        
-        self._ray_starts_w = torch.zeros(self._view.count, self.num_rays, 3, device=self.device)
-        self._ray_directions_w = torch.zeros(self._view.count, self.num_rays, 3, device=self.device)
+        self._offset_quat = quat_w.repeat(self._sensor_count, 1)
+        self._offset_pos = torch.tensor(list(self.cfg.offset.pos), device=self._device).repeat(self._sensor_count, 1)
+
+        if _ISAACLAB_V3:
+            self._ray_starts_w = wp.empty(
+                (self._sensor_count, self.num_rays), dtype=wp.vec3f, device=self._device
+            )
+            self._ray_directions_w = wp.empty(
+                (self._sensor_count, self.num_rays), dtype=wp.vec3f, device=self._device
+            )
+        else:
+            self._ray_starts_w = torch.zeros(self._sensor_count, self.num_rays, 3, device=self.device)
+            self._ray_directions_w = torch.zeros(self._sensor_count, self.num_rays, 3, device=self.device)
 
         # visualization of ray hits points (in debug_viz), show at most ~5k points
         self._viz_stride = max(1, self.num_rays // 5000)
@@ -168,24 +205,36 @@ class SharpaTacmap(MultiMeshRayCaster):
         Create buffers for storing data. used in initialization (_initialize_rays_impl).
         Note: different from ray_caster_camera, here num_rays is determined after loading points.npy
         """
-        self._data.pos_w = torch.zeros((self._view.count, 3), device=self._device)
-        self._data.quat_w = torch.zeros((self._view.count, 4), device=self._device)
+        if _ISAACLAB_V3:
+            self._data.create_buffers(self._sensor_count, self.num_rays, self._device)
+        else:
+            self._data.pos_w = torch.zeros((self._sensor_count, 3), device=self._device)
+            self._data.quat_w = torch.zeros((self._sensor_count, 4), device=self._device)
         self._data.output = {}
 
         # data structure: [Num_envs, Num_rays, Mesh_id]
-        self._data.output["distance_along_normal"] = torch.zeros((self._view.count, self.num_rays, 1), device=self._device, dtype=torch.uint8)
+        self._data.output["distance_along_normal"] = torch.zeros(
+            (self._sensor_count, self.num_rays, 1), device=self._device, dtype=torch.uint8
+        )
             
         # may switch to [Num_envs, H, W, Mesh_id] in future
         self._data.image_mesh_ids = torch.zeros(self._num_envs, self.num_rays, 1, device=self.device, dtype=torch.int16)
 
         # required by raycaster
-        self.drift = torch.zeros((self._view.count, 3), device=self._device, dtype=torch.float32)
-        self.bias  = torch.zeros((self._view.count, 3), device=self._device, dtype=torch.float32)
-        self.ray_cast_drift = torch.zeros((self._view.count, 3), device=self._device, dtype=torch.float32)
-        self.ray_cast_bias  = torch.zeros((self._view.count, 3), device=self._device, dtype=torch.float32)
+        if _ISAACLAB_V3:
+            self.drift = ProxyArray(wp.zeros(self._sensor_count, dtype=wp.vec3f, device=self._device))
+            self.ray_cast_drift = ProxyArray(wp.zeros(self._sensor_count, dtype=wp.vec3f, device=self._device))
+        else:
+            self.drift = torch.zeros((self._sensor_count, 3), device=self._device, dtype=torch.float32)
+            self.ray_cast_drift = torch.zeros((self._sensor_count, 3), device=self._device, dtype=torch.float32)
+        self.bias = torch.zeros((self._sensor_count, 3), device=self._device, dtype=torch.float32)
+        self.ray_cast_bias = torch.zeros((self._sensor_count, 3), device=self._device, dtype=torch.float32)
     
     def _update_ray_infos(self, env_ids: Sequence[int]):
         """Updates the ray information buffers."""
+
+        if _ISAACLAB_V3:
+            return super()._update_ray_infos(env_ids)
 
         # compute poses from current view
         # pos_w sensor parent position in world frame
@@ -206,7 +255,12 @@ class SharpaTacmap(MultiMeshRayCaster):
 
     def _update_buffers_impl(self, env_ids: Sequence[int]):
         """Fills the buffers of the sensor data. main sensing logic implemented here."""
-        self._update_ray_infos(env_ids)
+        if _ISAACLAB_V3:
+            # TacMap consumes all sensor images together, so update every environment.
+            self._update_ray_infos(self._ALL_ENV_MASK)
+            env_ids = self._ALL_INDICES
+        else:
+            self._update_ray_infos(env_ids)
         # increment frame count
         if env_ids is None:
             env_ids = torch.arange(self._num_envs, device=self.device)
@@ -217,42 +271,54 @@ class SharpaTacmap(MultiMeshRayCaster):
 
         # follow the multi_mesh_ray_caster
         # Update the mesh positions and rotations
-        mesh_idx = 0
-        for view, target_cfg in zip(self._mesh_views, self._raycast_targets_cfg):
-            if not target_cfg.track_mesh_transforms:
-                mesh_idx += self._num_meshes_per_env[target_cfg.prim_expr]
-                continue
+        if _ISAACLAB_V3:
+            self._update_mesh_transforms()
+            ray_starts_w = wp.to_torch(self._ray_starts_w)
+            ray_directions_w = wp.to_torch(self._ray_directions_w)
+            mesh_positions_w = wp.to_torch(self._mesh_positions_w)
+            mesh_orientations_w = wp.to_torch(self._mesh_orientations_w)
+        else:
+            mesh_idx = 0
+            for view, target_cfg in zip(self._mesh_views, self._raycast_targets_cfg):
+                if not target_cfg.track_mesh_transforms:
+                    mesh_idx += self._num_meshes_per_env[target_cfg.prim_expr]
+                    continue
 
-            # update position of the target meshes
-            pos_w, ori_w = obtain_world_pose_from_view(view, None)
-            pos_w = pos_w.squeeze(0) if len(pos_w.shape) == 3 else pos_w
-            ori_w = ori_w.squeeze(0) if len(ori_w.shape) == 3 else ori_w
+                # update position of the target meshes
+                pos_w, ori_w = obtain_world_pose_from_view(view, None)
+                pos_w = pos_w.squeeze(0) if len(pos_w.shape) == 3 else pos_w
+                ori_w = ori_w.squeeze(0) if len(ori_w.shape) == 3 else ori_w
 
-            if target_cfg.prim_expr in MultiMeshRayCaster.mesh_offsets:
-                pos_offset, ori_offset = MultiMeshRayCaster.mesh_offsets[target_cfg.prim_expr]
-                pos_w -= pos_offset
-                ori_w = math_utils.quat_mul(ori_offset.expand(ori_w.shape[0], -1), ori_w)
+                if target_cfg.prim_expr in MultiMeshRayCaster.mesh_offsets:
+                    pos_offset, ori_offset = MultiMeshRayCaster.mesh_offsets[target_cfg.prim_expr]
+                    pos_w -= pos_offset
+                    ori_w = math_utils.quat_mul(ori_offset.expand(ori_w.shape[0], -1), ori_w)
 
-            count = view.count
-            if count != 1:  # Mesh is not global, i.e. we have different meshes for each env
-                count = count // self._num_envs
-                pos_w = pos_w.view(self._num_envs, count, 3)
-                ori_w = ori_w.view(self._num_envs, count, 4)
+                count = view.count
+                if count != 1:  # Mesh is not global, i.e. we have different meshes for each env
+                    count = count // self._num_envs
+                    pos_w = pos_w.view(self._num_envs, count, 3)
+                    ori_w = ori_w.view(self._num_envs, count, 4)
 
-            self._mesh_positions_w[:, mesh_idx : mesh_idx + count] = pos_w
-            self._mesh_orientations_w[:, mesh_idx : mesh_idx + count] = ori_w
-            mesh_idx += count
+                self._mesh_positions_w[:, mesh_idx : mesh_idx + count] = pos_w
+                self._mesh_orientations_w[:, mesh_idx : mesh_idx + count] = ori_w
+                mesh_idx += count
+            ray_starts_w = self._ray_starts_w
+            ray_directions_w = self._ray_directions_w
+            mesh_positions_w = self._mesh_positions_w
+            mesh_orientations_w = self._mesh_orientations_w
 
         # ray cast and store the hits
         self.ray_hits_w[env_ids], ray_depth, ray_normal, _, ray_mesh_ids = raycast_dynamic_meshes(
-            self._ray_starts_w[env_ids],
-            self._ray_directions_w[env_ids],
+            ray_starts_w[env_ids],
+            ray_directions_w[env_ids],
             mesh_ids_wp=self._mesh_ids_wp,  # list with shape num_envs x num_meshes_per_env
             max_dist=self.cfg.max_distance,
-            mesh_positions_w=self._mesh_positions_w[env_ids],
-            mesh_orientations_w=self._mesh_orientations_w[env_ids],
+            mesh_positions_w=mesh_positions_w[env_ids],
+            mesh_orientations_w=mesh_orientations_w[env_ids],
             return_distance=True,
             return_normal=False,
+            return_mesh_id=self.cfg.update_mesh_ids,
         )
 
         cpd_hits = self.ray_hits_w[env_ids]            # (N,3)
@@ -265,16 +331,16 @@ class SharpaTacmap(MultiMeshRayCaster):
         # new start points = start + dir * (dist + eps)
         cpd_advance = (cpd_distance.clamp_min(0.0) + cpd_eps).unsqueeze(-1)            # (N,1)
             # use the same starts as first pass
-        cpd_ray_starts = self._ray_starts_w[env_ids] + self._ray_directions_w[env_ids] * cpd_advance              # (N,3)
+        cpd_ray_starts = ray_starts_w[env_ids] + ray_directions_w[env_ids] * cpd_advance              # (N,3)
 
         # second pass from advanced starts
         _, cpd_ray_depth, _, _, _ = raycast_dynamic_meshes(
             cpd_ray_starts,
-            -self._ray_directions_w[env_ids],
+            -ray_directions_w[env_ids],
             mesh_ids_wp=self._mesh_ids_wp,  # list with shape num_envs x num_meshes_per_env
             max_dist=self.cfg.cpd_max_dist, # cpd_max_dist is defined in cfg, which should provide a relatively large value
-            mesh_positions_w=self._mesh_positions_w[env_ids],
-            mesh_orientations_w=self._mesh_orientations_w[env_ids],
+            mesh_positions_w=mesh_positions_w[env_ids],
+            mesh_orientations_w=mesh_orientations_w[env_ids],
             return_distance=True,
             return_normal=False,
             return_mesh_id=False,
@@ -315,21 +381,6 @@ class SharpaTacmap(MultiMeshRayCaster):
 
             self._update_hit_viz_usd(hit_pts)
 
-    def _compute_view_world_poses(self, env_ids: Sequence[int]) -> tuple[torch.Tensor, torch.Tensor]:
-        if isinstance(self._view, XFormPrim):
-            if isinstance(env_ids, slice):
-                env_ids = self._ALL_INDICES
-            pos_w, quat_w = self._view.get_world_poses(env_ids)
-        elif isinstance(self._view, physx.ArticulationView):
-            pos_w, quat_w = self._view.get_root_transforms()[env_ids].split([3, 4], dim=-1)
-            quat_w = math_utils.convert_quat(quat_w, to="wxyz")
-        elif isinstance(self._view, physx.RigidBodyView):
-            pos_w, quat_w = self._view.get_transforms()[env_ids].split([3, 4], dim=-1)
-            quat_w = math_utils.convert_quat(quat_w, to="wxyz")
-        else:
-            raise RuntimeError(f"Unsupported view type: {type(self._view)}")
-        return pos_w.clone(), quat_w.clone()
-    
     """
     Additional Functions
     """
